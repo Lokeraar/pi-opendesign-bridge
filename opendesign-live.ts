@@ -136,6 +136,11 @@ const OFF_NONE = new Set<string>([
   "deepseek-v4-flash-vision-exp",
   "deepseek-v4-pro",
   "deepseek-v4.1-flash",
+  // Measured 2026-12-15 against our gateway: `reasoning_effort: "none"` is accepted and reports
+  // zero reasoning tokens, so thinking can be turned off. Without this line the id was offered
+  // every level and no way to stop thinking, because `thinkingLevelMap()` leaves `off` unset for
+  // an id in neither set.
+  "deepseek-v4.1-flash-1214",
   "gpt-6-luna",
   "mimo-v2.6-flash",
   "mimo-v2.6-pro",
@@ -180,6 +185,15 @@ export const STATIC_MODELS: LiveModelConfig[] = ([
   ["deepseek-v4-flash-vision-exp", 1_048_000, 232_000, true],
   ["deepseek-v4-pro", 1_048_000, 232_000, false],
   ["deepseek-v4.1-flash", 1_048_000, 232_000, true],
+  // Fork-local, and deliberately data rather than inference: the gateway serves this dated
+  // checkpoint, the curated table did not describe it, and the refresh therefore published it as
+  // `{ medium: "medium" }` with every other level null — one level offered, `off` included among
+  // the missing. `scripts/probe-models.mjs deepseek-v4.1-flash-1214` measured the real map
+  // (every level accepted, `off` = "none", window 1_048_000, ceiling 232_000, images accepted),
+  // and this entry is that measurement. It is not inherited from `deepseek-v4.1-flash`: the donor
+  // rules keep dated checkpoints distinct on purpose, so the only honest way to curate one is to
+  // measure it.
+  ["deepseek-v4.1-flash-1214", 1_048_000, 232_000, true],
   ["glm-5.3-flash", 1_048_000, 128_000, true],
   ["glm-5.3-flashx", 1_000_000, 128_000, true],
   ["gpt-6-luna", 1_050_000, 128_000, true],

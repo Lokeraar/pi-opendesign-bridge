@@ -155,6 +155,26 @@ console.log("\nan unknown id is not invented");
   rmSync(agentDir, { recursive: true, force: true });
 }
 
+// ---------------------------------------------------------------------------
+// 5. Our fork pins what we measured. A model the gateway serves and the curated
+//    table did not describe is published as `{ medium }`, whatever it accepts;
+//    the measurement below is what makes this entry data rather than a guess.
+// ---------------------------------------------------------------------------
+console.log("\nthe fork pins the model it measured");
+{
+  const { STATIC_MODELS, thinkingLevelMap } = await load("opendesign-live.ts");
+  const pinned = STATIC_MODELS.find((m) => m.id === NEW_ID);
+  check("the measured id is in the curated table", pinned !== undefined);
+  check("with the window the gateway declared", pinned?.contextWindow === 1_048_000, String(pinned?.contextWindow));
+  check("and the ceiling the probe measured", pinned?.maxTokens === 232_000, String(pinned?.maxTokens));
+  check("and it takes images, as declared", JSON.stringify(pinned?.input) === JSON.stringify(["text", "image"]));
+  const map = thinkingLevelMap(NEW_ID);
+  for (const level of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
+    check(`level ${level} is offered, because it was accepted`, map[level] === level, String(map[level]));
+  }
+  check("and thinking can be turned off", map.off === "none", String(map.off));
+}
+
 console.log(`\n${passed} passed, ${failed.length} failed`);
 for (const f of failed) console.log(`  not ok   ${f}`);
 if (failed.length) process.exit(1);

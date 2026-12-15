@@ -184,11 +184,14 @@ console.log("\na relocated agent dir and a differently-named store folder");
 
 console.log("\na broken catalog tree must never take the provider down");
 {
-  const { readFileSync: rf3 } = await import("node:fs");
+  const { readFileSync: rf3, existsSync } = await import("node:fs");
   const { makeRefreshModels } = await load("opendesign-live.ts");
   const agentDir = process.env.HOME + "/" + ".pi/agent";
-  const cfg = rf3(join(agentDir, "models.json"), "utf8");
-  const key = JSON.parse(cfg).providers?.opendesign?.apiKey;
+  // Absent credentials must skip this case, not crash the suite: the file is optional and a machine
+  // that never configured the provider cannot satisfy it. `existsSync` sits before the read for the
+  // same reason the read below sits inside the guard.
+  const cfg = existsSync(join(agentDir, "models.json")) ? rf3(join(agentDir, "models.json"), "utf8") : undefined;
+  const key = cfg === undefined ? undefined : JSON.parse(cfg).providers?.opendesign?.apiKey;
   if (!key) {
     console.log("  --   sin credencial de opendesign, se omite");
   } else {

@@ -204,8 +204,9 @@ aborted refresh still persists what it already knew.
 
 > [!IMPORTANT]
 > Measuring still exists, but only as **explicit maintenance** —
-> `scripts/probe-models.mjs` and `PI_OPENDESIGN_REPROBE=1`. Both spend real
-> inference and both are opt-in. Nothing on the refresh path calls them.
+> `scripts/probe-models.mjs`, `PI_OPENDESIGN_REPROBE=1` and
+> `PI_OPENDESIGN_PROBE=<ids>`. All three spend real inference and all three are
+> opt-in. Nothing on the refresh path calls them.
 
 > [!NOTE]
 > `PI_OPENDESIGN_LIVE=0` disables the live layer entirely (curated catalog only). The same applies via `PI_OFFLINE` for the network phase.
@@ -568,6 +569,16 @@ node --experimental-strip-types scripts/probe-models.mjs gpt-6-luna kimi-k2.7-co
 # Re-probe after an interactive refresh; writes a report and prints drift to stderr
 PI_OPENDESIGN_REPROBE=1 pi
 ```
+
+```
+# Measure a model the endpoint serves but the catalog does not describe yet
+PI_OPENDESIGN_PROBE=deepseek-v4.1-flash-1214 pi
+PI_OPENDESIGN_PROBE=id-one,id-two pi
+```
+
+These two gates answer different halves of the same question, and neither implies the other: `PI_OPENDESIGN_REPROBE` audits the ids the catalog already holds, while `PI_OPENDESIGN_PROBE` measures ids it does not.
+
+That second half matters because of what the refresh does with an unknown id. A model absent from the curated table is published with `provenance: "vanilla"`, which is `{ medium: "medium" }` with every other level `null` — one level offered, and no way to turn thinking off. The refresh cannot fix that: it is free by contract and probing is not. So naming the id is the only reachable path to its real map. The result lands in `uncuratedMeasured` in the same report, alongside the `uncurated` list that was already there; it is reported and never applied, so adding the model to the curated table stays a deliberate edit. Naming an id the endpoint does not serve measures nothing rather than inventing it, and naming an id the catalog already holds is skipped, because the audit loop has already paid for that measurement.
 
 The report goes to `~/.pi/agent/opendesign-reprobe.json`. Findings are labelled by what the comparison actually rests on: `probe` rows are measurements, `gateway-declaration` rows are not — confirm those against vendor docs before changing a curated value.
 

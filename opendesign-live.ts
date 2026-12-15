@@ -599,7 +599,28 @@ export interface ReprobeReport {
   changed: ReprobeFinding[];
   retired: string[];
   uncurated: string[];
+  /**
+   * Models measured because they were NAMED, not because they are curated.
+   *
+   * `uncurated` lists ids the endpoint serves that the catalog does not describe.
+   * A model absent from the curated table reaches the store as
+   * `provenance: "vanilla"`, which is `{ medium: "medium" }` with every other
+   * level null — so a freshly announced id silently offers one level and cannot
+   * even turn thinking off. Nothing on the refresh path may probe it, because
+   * the refresh must cost nothing, so the only way to learn its real map is to
+   * ask for it by name. That is what this array records: a measurement, reported
+   * and never applied.
+   */
+  uncuratedMeasured: UncuratedMeasurement[];
   findings: ReprobeFinding[];
+}
+
+/** What a named, uncurated model actually accepted. Report-only. */
+export interface UncuratedMeasurement {
+  id: string;
+  reasoning: boolean;
+  maxTokens: number;
+  thinkingLevelMap: ThinkingLevelMap;
 }
 
 function truthyEnv(envName: string): boolean {
@@ -692,6 +713,14 @@ export async function runReprobeAudit(options: {
   signal: AbortSignal;
   curated: readonly LiveModelConfig[];
   live: readonly LiveListing[];
+  /**
+   * Ids to measure on request, curated or not. Curated ids are already audited by
+   * the loop below; naming one buys the same measurement twice, so it is skipped
+   * there. An id the endpoint does not serve is not invented. Empty by default:
+   * probing is paid, and an audit that probed every uncurated id would spend the
+   * operator's money on models they never asked about.
+   */
+  probeIds?: readonly string[];
 }): Promise<ReprobeReport | undefined> {
   const liveById = new Map(options.live.map((l) => [l.id, l]));
   const curatedIds = new Set(options.curated.map((m) => m.id));
@@ -713,6 +742,29 @@ export async function runReprobeAudit(options: {
     findings.push(...diffCuratedVsMeasured(entry, measured));
   }
 
+  // Named, uncurated models. The list above already knows these ids exist and
+  // reports them without measuring: discovery is not a mandate to spend. Here the
+  // operator asked for a specific model by name, which is the only reachable path
+  // to a real map for an id the curated table does not hold.
+  const uncuratedMeasured: UncuratedMeasurement[] = [];
+  for (const id of options.probeIds ?? []) {
+    if (options.signal.aborted) return undefined;
+    if (curatedIds.has(id)) continue; // the loop above already measured it
+    const listing = liveById.get(id);
+    if (!listing) continue; // not served: never invented
+    const measured = await probeNewModel(listing, options.baseUrl, options.key, options.signal);
+    if (!measured) {
+      findings.push({ id, field: "thinkingLevelMap", curated: null, measured: null, status: "probe-failed", basis: "none" });
+      continue;
+    }
+    uncuratedMeasured.push({
+      id,
+      reasoning: measured.reasoning,
+      maxTokens: measured.maxTokens,
+      thinkingLevelMap: measured.thinkingLevelMap,
+    });
+  }
+
   const report: ReprobeReport = {
     generatedAt: new Date().toISOString(),
     baseUrl: options.baseUrl,
@@ -720,6 +772,7 @@ export async function runReprobeAudit(options: {
     changed: findings.filter((f) => f.status === "changed"),
     retired,
     uncurated,
+    uncuratedMeasured,
     findings,
   };
   writeReprobeReport(options.agentDir, report);
@@ -804,6 +857,8 @@ export interface RefreshModelsOptions {
   killSwitchEnv?: string;
   /** Env var name for the curated re-probe audit (default PI_OPENDESIGN_REPROBE). */
   reprobeEnv?: string;
+  /** Env var naming the uncurated model ids to measure, comma-separated. */
+  probeEnv?: string;
 }
 
 function liveDisabled(envName: string): boolean {
@@ -982,8 +1037,19 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
     // Maintenance-only and explicitly paid: re-probe the curated ids and report
     // drift + retired ids. Never runs on the refresh path; gated behind an env
     // var because it is billable inference.
-    if (truthyEnv(options.reprobeEnv ?? "PI_OPENDESIGN_REPROBE")) {
-      await runReprobeAudit({ agentDir: options.agentDir, baseUrl, key, signal: ctx.signal, curated, live });
+    //
+    // `PI_OPENDESIGN_PROBE` is the companion gate for the other half of the same
+    // problem: a model the endpoint just announced has no curated row, so the
+    // audit above would list it and measure nothing, leaving the store's
+    // conservative `{ medium: "medium" }` as its only map forever. Naming it here
+    // measures it. Neither gate implies the other: an operator may audit drift,
+    // measure a specific new model, or both.
+    const probeIds = (process.env[options.probeEnv ?? "PI_OPENDESIGN_PROBE"] ?? "")
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    if (truthyEnv(options.reprobeEnv ?? "PI_OPENDESIGN_REPROBE") || probeIds.length > 0) {
+      await runReprobeAudit({ agentDir: options.agentDir, baseUrl, key, signal: ctx.signal, curated, live, probeIds });
     }
 
     return donated;

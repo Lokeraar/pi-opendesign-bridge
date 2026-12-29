@@ -168,7 +168,15 @@ cache in headless modes. The merged result is stored in
 | Phase | When it runs | Uses network? | What it does |
 |---|---|---|---|
 | **Restore** | Every time Pi creates the provider (`pi -p`, `--list-models`, sessions) | no | Rebuilds the last-known catalog from `models-store.json`, merging again so the curated values win. It only writes back when the merge actually changed something. |
-| **Live fetch** | Interactive startup and `/model` search — 15 second budget, skipped when `PI_OFFLINE` is set | yes | Calls `GET /v1/models`, merges the membership, saves the result. Any error is swallowed on purpose: the curated layer keeps Pi usable regardless. |
+| **Background fetch** | At startup, only when the stored catalog is older than the TTL (24 h by default) | yes, detached | Calls `GET /v1/models` **without being awaited** and writes the result to `models-store.json` for the next session. Nobody waits for it, so a slow gateway cannot delay startup. |
+| **Explicit fetch** | `/opendesign-refresh`, `PI_OPENDESIGN_REFRESH=1`, or Pi's own refresh (`context.force`) | yes, waited | Calls `GET /v1/models`, merges, persists, and reports what was added or dropped — so asking for freshness gets you the answer in the run you asked in. |
+
+> **Why the fetch is detached.** It used to run inside the provider refresh, which Pi awaits, with a 15 s budget. Every startup and every `/model` search therefore cost up to 15 s against a gateway that often answers much slower than that. The live layer only decides *membership*; the curated values that Pi actually needs are already local. Refreshing for the next session is enough, and the explicit path exists for when it is not.
+
+> **Concurrent sessions do not stampede.** An attempt stamp is claimed *before* the request, so five windows opening at once still produce one `GET /models`, not five.
+
+> **A failed fetch buys no silence.** The freshness clock is only set by a successful one, so the next start tries again.
+
 
 ### 🧪 Discovery costs nothing
 
@@ -524,6 +532,8 @@ Curated values live in `~/.pi/agent/models.json` (optional — the bundled catal
 | Env var | Effect |
 |---|---|
 | `PI_OPENDESIGN_LIVE=0` | Disable the live `/models` fetch (curated catalog only). |
+| `PI_OPENDESIGN_TTL_HOURS` | Hours before the stored catalog counts as stale (default `24`). `0` means always due. |
+| `PI_OPENDESIGN_REFRESH=1` | Run the fetch **waited**, in this session, once — the same thing `/opendesign-refresh` does. |
 | `PI_OFFLINE` | Pi-wide: skip the network refresh phase (cache-only restore still runs). |
 
 ## 🚀 Development

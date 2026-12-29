@@ -43,7 +43,7 @@
     "url": "https://github.com/Lokeraar/pi-opendesign-bridge/issues"
   },
   "scripts": {
-    "test": "node --experimental-strip-types scripts/test-donors.mjs && node --experimental-strip-types scripts/test-refresh.mjs",
+    "test": "node --experimental-strip-types scripts/test-donors.mjs && node --experimental-strip-types scripts/test-refresh.mjs && node --experimental-strip-types scripts/test-schedule.mjs",
     "diagnose": "node --experimental-strip-types scripts/diagnose.mjs"
   },
   "publishConfig": {

@@ -29,6 +29,12 @@ const {
   readCuratedIndex,
 } = await load("donors-opendesign.ts");
 
+// The live layer must be exercised even when the running shell has the kill
+// switch on (Gentle Shell sets PI_OPENDESIGN_LIVE=0 by default), otherwise
+// every assertion below passes or fails for the wrong reason: nothing runs.
+delete process.env.PI_OPENDESIGN_LIVE;
+delete process.env.PI_OFFLINE;
+
 let passed = 0;
 const failed = [];
 const check = (name, cond, detail) => {
@@ -211,6 +217,7 @@ console.log("\na broken catalog tree must never take the provider down");
         credential: { type: "api_key", key },
         stored: undefined,
         allowNetwork: true,
+        force: true, // awaited path: these assertions are about the merge, not the schedule
         signal: AbortSignal.any([AbortSignal.timeout(20000)]),
         async publish() {
           published++;

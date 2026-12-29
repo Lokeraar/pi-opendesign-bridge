@@ -37,6 +37,7 @@
  */
 
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { PLAN_ALL, type PlanId, planRowFor } from "./plan-models.ts";
 import { join } from "node:path";
 import {
   type BundledCatalog,
@@ -1113,7 +1114,7 @@ export async function refreshCatalogNow(options: {
 }
 
 /** The models a previous session stored, in `models-store.json` shape. */
-function readStoredModels(agentDir: string): LiveModelConfig[] {
+export function readStoredModels(agentDir: string): LiveModelConfig[] {
   try {
     const parsed = JSON.parse(readFileSync(join(agentDir, STORE_FILE), "utf8")) as Record<
       string,
@@ -1126,8 +1127,92 @@ function readStoredModels(agentDir: string): LiveModelConfig[] {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Plan filter
+// ---------------------------------------------------------------------------
+//
+// The gateway states what exists for a key, never what the subscription pays
+// for: `GET /models` carries no tier. So the plan is declared once — a file or
+// an env var — and the map in plan-models.ts decides which of the served ids
+// belong to it. Filtering is a view over the catalog: the store keeps every
+// model, so changing plan shows the new set without refetching anything.
+
+const PLAN_FILE = "opendesign-plan.json";
+/** Env override; wins over the stored file. */
+const PLAN_ENV = "PI_OPENDESIGN_PLAN";
+
+export type PlanSelection = PlanId | typeof PLAN_ALL;
+
+export interface PlanSetting {
+  /** The effective plan, or undefined when filtering is off. */
+  plan?: PlanSelection;
+  /** Where the value came from, so /opendesign-plan can say it out loud. */
+  source: "env" | "file" | "none";
+}
+
+function isPlanId(value: string): value is PlanId {
+  return (["go", "plus", "pro", "max", "ultra"] as const).includes(value as PlanId);
+}
+
+/** The plan the session should show, env first, then the stored file. */
+export function resolvePlan(agentDir: string): PlanSetting {
+  const fromEnv = process.env[PLAN_ENV]?.trim().toLowerCase();
+  if (fromEnv === PLAN_ALL) return { plan: PLAN_ALL, source: "env" };
+  if (fromEnv && isPlanId(fromEnv)) return { plan: fromEnv, source: "env" };
+  try {
+    const parsed = JSON.parse(readFileSync(join(agentDir, PLAN_FILE), "utf8")) as { plan?: unknown };
+    const stored = typeof parsed?.plan === "string" ? parsed.plan.trim().toLowerCase() : "";
+    if (stored === PLAN_ALL) return { plan: PLAN_ALL, source: "file" };
+    if (isPlanId(stored)) return { plan: stored, source: "file" };
+  } catch {
+    // no file yet, or unreadable: filtering stays off rather than guessing
+  }
+  return { source: "none" };
+}
+
+/** Persist the chosen plan so the next session starts with it. */
+export function writePlan(agentDir: string, plan: PlanSelection): void {
+  writeFileSync(join(agentDir, PLAN_FILE), `${JSON.stringify({ plan }, null, 2)}\n`);
+}
+
+export interface PlanFilterResult {
+  models: LiveModelConfig[];
+  /** Hidden because the table says this plan does not include them. */
+  hiddenByPlan: string[];
+  /** Hidden because the table does not list them at all. */
+  hiddenNotInTable: string[];
+}
+
+/**
+ * Reduce the catalog to what the plan includes.
+ *
+ * An id with no row in the table is hidden while a plan is active — the table is
+ * the only evidence of entitlement, and showing an unlisted model is how a
+ * flagship leaks into Go. The count is reported by /opendesign-plan so a new
+ * model the page has not listed yet is visible as a number, not as silence.
+ */
+export function applyPlan(models: readonly LiveModelConfig[], plan: PlanSelection | undefined): PlanFilterResult {
+  if (!plan || plan === PLAN_ALL) return { models: [...models], hiddenByPlan: [], hiddenNotInTable: [] };
+  const kept: LiveModelConfig[] = [];
+  const hiddenByPlan: string[] = [];
+  const hiddenNotInTable: string[] = [];
+  for (const model of models) {
+    const row = planRowFor(model.id);
+    if (!row) {
+      hiddenNotInTable.push(model.id);
+      continue;
+    }
+    if (row.plans[plan]?.included) kept.push(model);
+    else hiddenByPlan.push(model.id);
+  }
+  return { models: kept, hiddenByPlan, hiddenNotInTable };
+}
+
 export function makeRefreshModels(options: RefreshModelsOptions) {
   const envName = options.killSwitchEnv ?? "PI_OPENDESIGN_LIVE";
+  // Snapshot once per refresh: one /opendesign-plan edit cannot change the list
+  // halfway through building it.
+  const plan = resolvePlan(options.agentDir).plan;
 
   return async function refreshModels(
     ctx: RefreshModelsContextLike,
@@ -1190,7 +1275,7 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
         });
         if (!ok || ctx.signal.aborted) return undefined;
       }
-      return merged;
+      return applyPlan(merged, plan).models;
     };
 
     if (!ctx.allowNetwork) return settleCached();
@@ -1257,7 +1342,7 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
     // Only a SUCCESS sets the freshness clock. A fetch that failed must not buy
     // 24 h of silence.
     if (persisted) writeRefreshStamp(options.agentDir, { lastAttemptAt: now, lastSuccessAt: Date.now() });
-    if (!persisted || ctx.signal.aborted) return donated;
+    if (!persisted || ctx.signal.aborted) return applyPlan(donated, plan).models;
 
     // Maintenance-only and explicitly paid: re-probe the curated ids and report
     // drift + retired ids. Never runs on the refresh path; gated behind an env
@@ -1266,6 +1351,6 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
       await runReprobeAudit({ agentDir: options.agentDir, baseUrl, key, signal: ctx.signal, curated, live });
     }
 
-    return donated;
+    return applyPlan(donated, plan).models;
   };
 }

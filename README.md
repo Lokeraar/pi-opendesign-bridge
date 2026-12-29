@@ -536,6 +536,35 @@ Curated values live in `~/.pi/agent/models.json` (optional — the bundled catal
 | `PI_OPENDESIGN_REFRESH=1` | Run the fetch **waited**, in this session, once — the same thing `/opendesign-refresh` does. |
 | `PI_OFFLINE` | Pi-wide: skip the network refresh phase (cache-only restore still runs). |
 
+## 🎫 Plan filter
+
+The gateway says which models **exist** for your key, never which ones your
+subscription **pays for**: `GET /models` carries no tier. So the plan is declared
+once — `/opendesign-plan go` writes `opendesign-plan.json` next to the store —
+and the map in `plan-models.ts` (generated from the pricing page's "Model
+Comparison Across All Plans" table) decides which of the served ids are shown.
+
+```text
+/opendesign-plan          → which plan is in force, how many ids it shows and hides
+/opendesign-plan go       → persist a plan (go | plus | pro | max | ultra | all)
+```
+
+- **Filtering is a view.** The store keeps every model; switching plan changes
+  the list, never the fetch. `all` turns filtering off; so does no setting at
+  all.
+- **Env wins.** `PI_OPENDESIGN_PLAN` overrides the stored file for one session.
+- **Unknown ids are hidden while a plan is active** and reported by count —
+  the table is the only evidence of entitlement. An unreadable plan file leaves
+  filtering off rather than guessing.
+- **Ids match exactly after normalisation** (punctuation dropped), by id or by
+  the page's written name: `gpt-6.1-terra` meets `gpt-6-1-terra`, `seedream-5.0`
+  meets `seedream-5-lite-pro` ("Seedream 5.0"), and the `-1214` variants reach
+  their row. A hand-written alias exists for the one id that needs it.
+
+Go, for reference: **18 of 67** rows (the Coding Plan text models); Plus 58; Pro,
+Max and Ultra 66. The filter hides models, it does not grant credits — the
+gateway still decides whether a call passes.
+
 ## 🚀 Development
 
 Layout (flat, mirrors `@fanchaozz/provider-manager`):

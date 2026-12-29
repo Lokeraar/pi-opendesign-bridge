@@ -6,11 +6,12 @@
   "main": "./index.ts",
   "files": [
     "*.ts",
-    "README.md",
     "LICENSE",
+    "README.md",
+    "donors-opendesign.ts",
+    "plan-models.ts",
     "scripts/diagnose.mjs",
-    "scripts/test-refresh.mjs",
-    "donors-opendesign.ts"
+    "scripts/test-refresh.mjs"
   ],
   "pi": {
     "extensions": [
@@ -43,7 +44,7 @@
     "url": "https://github.com/Lokeraar/pi-opendesign-bridge/issues"
   },
   "scripts": {
-    "test": "node --experimental-strip-types scripts/test-donors.mjs && node --experimental-strip-types scripts/test-refresh.mjs && node --experimental-strip-types scripts/test-schedule.mjs",
+    "test": "node --experimental-strip-types scripts/test-donors.mjs && node --experimental-strip-types scripts/test-refresh.mjs && node --experimental-strip-types scripts/test-schedule.mjs && node --experimental-strip-types scripts/test-plan.mjs",
     "diagnose": "node --experimental-strip-types scripts/diagnose.mjs"
   },
   "publishConfig": {

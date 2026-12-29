@@ -64,12 +64,21 @@ function readPackageVersion(): string | undefined {
   }
 }
 import {
+  applyPlan,
   makeRefreshModels,
   readProviderConfig,
+  readStoredModels,
   refreshCatalogNow,
+  resolvePlan,
   STATIC_MODELS,
+  writePlan,
   OPENDESIGN_BASE_URL,
 } from "./opendesign-live.ts";
+import type { PlanSelection } from "./opendesign-live.ts";
+import { PLAN_ALL, PLAN_IDS } from "./plan-models.ts";
+
+/** Every value /opendesign-plan accepts: the five plans plus the unfiltered view. */
+const PLAN_CHOICES: readonly string[] = [...PLAN_IDS, PLAN_ALL];
 
 export default async function (pi: ExtensionAPI) {
   const agentDir = getAgentDir();
@@ -118,6 +127,62 @@ export default async function (pi: ExtensionAPI) {
       }
     },
   });
+
+  // What the subscription pays for is not in the API, so the plan is declared:
+  // this command shows the current one and how much of the catalog it hides,
+  // and accepts a new plan to persist for the next sessions.
+  pi.registerCommand("opendesign-plan", {
+    description: "Show or set the OpenDesign plan filter (go | plus | pro | max | ultra | all)",
+    handler: async (args, ctx) => {
+      const wanted = (args ?? "").trim().toLowerCase();
+      if (wanted === "") {
+        reportPlan(ctx);
+        return;
+      }
+      if (!PLAN_CHOICES.includes(wanted)) {
+        ctx.ui.notify("Unknown plan: " + wanted + ". Use go, plus, pro, max, ultra or all.", "error");
+        return;
+      }
+      try {
+        writePlan(agentDir, wanted as PlanSelection);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify("Could not save the plan: " + message, "error");
+        return;
+      }
+      reportPlan(ctx);
+      ctx.ui.notify("Plan saved: " + wanted + ". Reopen /model (or restart) to see the list.", "info");
+    },
+  });
+}
+
+/** What the command handler needs from Pi's command context. */
+interface NotifyContext {
+  ui: {
+    notify(message: string, level: "info" | "warning" | "error"): void;
+  };
+}
+
+/** Print the plan in force and what it includes or hides. */
+function reportPlan(ctx: NotifyContext): void {
+  const agentDir = getAgentDir();
+  const setting = resolvePlan(agentDir);
+  if (!setting.plan) {
+    ctx.ui.notify("No plan filter is set: the whole catalog is shown. Set one with /opendesign-plan go", "info");
+    return;
+  }
+  const models = readStoredModels(agentDir);
+  const result = applyPlan(models, setting.plan);
+  const lines: string[] = [];
+  lines.push("Plan: " + setting.plan + " (" + setting.source + ")");
+  lines.push("visible: " + result.models.length + " of " + models.length);
+  if (result.hiddenByPlan.length > 0) {
+    lines.push("hidden by plan: " + result.hiddenByPlan.length);
+  }
+  if (result.hiddenNotInTable.length > 0) {
+    lines.push("not in the pricing table: " + result.hiddenNotInTable.length + " (" + result.hiddenNotInTable.slice(0, 8).join(", ") + (result.hiddenNotInTable.length > 8 ? ", ..." : "") + ")");
+  }
+  ctx.ui.notify(lines.join(" | "), "info");
 }
 
 /**

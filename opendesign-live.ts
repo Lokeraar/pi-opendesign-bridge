@@ -36,7 +36,8 @@
  * real logic natively (node ≥ 22.6 type stripping) without the Pi runtime.
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { PLAN_ALL, type PlanId, planRowFor } from "./plan-models.ts";
 import { join } from "node:path";
 import {
   type BundledCatalog,
@@ -869,8 +870,349 @@ function overlayBundledUnsafe(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Scheduling — stale-while-revalidate
+// ---------------------------------------------------------------------------
+//
+// The catalog is used far more often than it changes, and the gateway is slow
+// often enough that waiting for it on every startup is the difference between
+// Pi opening instantly and Pi hanging for the length of a timeout. So the two
+// halves of a refresh are separated:
+//
+//   read   — the stored + curated merge, resolved synchronously, is what this
+//            session gets. Never waits, never fails, costs nothing.
+//   write  — `GET /models`, which lands in models-store.json for the NEXT
+//            session. Detached by default, awaited only when explicitly asked
+//            for (`ctx.force`, `/opendesign-refresh`, PI_OPENDESIGN_REFRESH=1).
+//
+// Freshness is a timestamp, not a per-startup gamble: inside the TTL nothing is
+// fetched at all. A separate attempt stamp throttles concurrent sessions, so
+// five windows open at once cannot turn into five requests.
+//
+// Pi uses the same shape for its own remote catalogs (a 4 h interval plus a
+// `force` bypass), so this is the runtime's convention and not a private one.
+
+const STORE_FILE = "models-store.json";
+const REFRESH_STAMP_FILE = "opendesign-refresh.json";
+const DEFAULT_REFRESH_TTL_MS = 24 * 60 * 60 * 1_000;
+/** Two sessions inside this window share one attempt, whatever the TTL says. */
+const MIN_REFRESH_ATTEMPT_GAP_MS = 10 * 60 * 1_000;
+const BACKGROUND_REFRESH_TIMEOUT_MS = 8_000;
+/** Set to 1 to run the live fetch awaited, in this session, once. */
+const REFRESH_NOW_ENV = "PI_OPENDESIGN_REFRESH";
+/** Hours before the stored catalog counts as stale. 0 = always due. */
+const TTL_ENV = "PI_OPENDESIGN_TTL_HOURS";
+
+interface RefreshStamp {
+  /** When a fetch was last STARTED. Throttles concurrent sessions. */
+  lastAttemptAt?: number;
+  /** When a fetch last SUCCEEDED. Decides staleness. */
+  lastSuccessAt?: number;
+}
+
+function refreshTtlMs(): number {
+  const raw = process.env[TTL_ENV];
+  if (raw === undefined || raw.trim() === "") return DEFAULT_REFRESH_TTL_MS;
+  const hours = Number(raw);
+  // A typo must not silently turn the live layer off, so anything unparseable
+  // falls back to the default rather than to "never refresh".
+  if (!Number.isFinite(hours) || hours < 0) return DEFAULT_REFRESH_TTL_MS;
+  return hours * 60 * 60 * 1_000;
+}
+
+function readRefreshStamp(agentDir: string): RefreshStamp {
+  try {
+    const parsed = JSON.parse(readFileSync(join(agentDir, REFRESH_STAMP_FILE), "utf8")) as RefreshStamp;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeRefreshStamp(agentDir: string, stamp: RefreshStamp): void {
+  try {
+    writeFileSync(join(agentDir, REFRESH_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`);
+  } catch {
+    // The stamp is an optimisation. Losing it costs one extra fetch, never a
+    // broken startup, so a read-only agent dir must not throw here.
+  }
+}
+
+/**
+ * Write the catalog into Pi's model store exactly where `ctx.publish({persist})`
+ * writes it, but without a context that may already be torn down. A background
+ * refresh outlives the refresh call that started it; its only durable channel
+ * is the file the next session restores from.
+ *
+ * Written through a temp file + rename so a crash mid-write cannot leave Pi a
+ * half-parsed store. Other providers' entries are preserved untouched.
+ */
+function persistStoreEntry(agentDir: string, models: LiveModelConfig[]): void {
+  const path = join(agentDir, STORE_FILE);
+  let store: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) store = parsed as Record<string, unknown>;
+  } catch {
+    store = {}; // no store yet, or unreadable: start from an empty one
+  }
+  store[PROVIDER_ID] = { models, checkedAt: Date.now() };
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, `${JSON.stringify(store, null, 2)}\n`);
+  renameSync(tmp, path);
+}
+
+interface BuildFromListingOptions {
+  live: readonly LiveListing[];
+  curatedById: Map<string, LiveModelConfig>;
+  storedById: Map<string, LiveModelConfig>;
+  bundled: readonly BundledCatalog[];
+  compat?: Record<string, unknown>;
+}
+
+/**
+ * Membership from a successful `GET /models`, with curated values winning and
+ * brand-new ids built from free sources only.
+ *
+ * Extracted so the awaited and the detached path cannot disagree: two copies of
+ * this merge is how the two halves of a refresh start telling different stories
+ * about the same catalog.
+ */
+function buildFromListing(options: BuildFromListingOptions): LiveModelConfig[] {
+  const { live, curatedById, storedById, bundled, compat } = options;
+  const out: LiveModelConfig[] = [];
+  // Ids this refresh characterised from free metadata alone. They are the only
+  // ones the gateway budget may lower: curated and stored values have evidence
+  // behind them, a free entry has a declaration and nothing else.
+  const freeIds = new Set<string>();
+  for (const listing of live) {
+    const known = curatedById.get(listing.id);
+    if (known) {
+      out.push(known); // curated values are never overwritten by metadata
+      continue;
+    }
+    const previous = storedById.get(listing.id);
+    if (previous) {
+      out.push(normalize(previous, compat)); // already resolved in a past session
+      continue;
+    }
+    // Brand-new id. Built from free sources only: `GET /models` metadata plus
+    // Pi's bundled catalogs. No POST, no charge, no timeout to blow.
+    out.push(freeModel(listing));
+    freeIds.add(listing.id);
+  }
+
+  // Los catalogos de Pi se aplican DESPUES de construir, para que ganen
+  // sobre la capa curada: el orden es model card > openrouter > resto, igual
+  // que en el bridge de Enclave.
+  //
+  // Y sobre los ids nuevos, despues de los donantes, el techo lo manda el
+  // gateway: un catalogo de proveedor no puede declarar mas salida de la que
+  // el endpoint presupuesta para un modelo que nadie midio.
+  const ceilings = new Map<string, number>();
+  for (const listing of live) if (listing.outputBudget !== undefined) ceilings.set(listing.id, listing.outputBudget);
+  return clampToGatewayBudget(overlayBundled(out, bundled), ceilings, freeIds);
+}
+
+interface BackgroundRefreshOptions {
+  agentDir: string;
+  baseUrl: string;
+  key: string;
+  curated: readonly LiveModelConfig[];
+  curatedById: Map<string, LiveModelConfig>;
+  storedModels: readonly LiveModelConfig[];
+  bundled: readonly BundledCatalog[];
+  compat?: Record<string, unknown>;
+}
+
+/**
+ * The detached half: fetch, merge, persist. Nobody awaits this, so it must
+ * swallow every failure — the stored catalog is already serving the session
+ * that started it, and the next one retries after the throttle window.
+ */
+async function refreshInBackground(options: BackgroundRefreshOptions): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BACKGROUND_REFRESH_TIMEOUT_MS);
+  try {
+    const live = await fetchLiveListing(options.baseUrl, options.key, controller.signal);
+    if (!live || !live.length) return; // no answer, or an empty one: keep what we have
+
+    reconcileRetired(
+      options.agentDir,
+      new Set(live.map((l) => l.id)),
+      [...options.storedModels, ...options.curated],
+    );
+    const models = buildFromListing({
+      live,
+      curatedById: options.curatedById,
+      storedById: new Map(options.storedModels.map((m) => [m.id, m])),
+      bundled: options.bundled,
+      compat: options.compat,
+    });
+    persistStoreEntry(options.agentDir, models);
+    writeRefreshStamp(options.agentDir, {
+      lastAttemptAt: Date.now(),
+      lastSuccessAt: Date.now(),
+    });
+  } catch {
+    // Deliberate: a failed background refresh changes nothing observable. The
+    // attempt stamp is already written, so it will not be retried in a loop.
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * One awaited refresh, for `/opendesign-refresh` and PI_OPENDESIGN_REFRESH=1:
+ * the caller asked for freshness and gets the new list in the same run.
+ *
+ * Returns the ids added and dropped, which is the only useful answer to "did
+ * anything change?". Undefined when there is no credential or the gateway did
+ * not answer — never a silently empty success.
+ */
+export async function refreshCatalogNow(options: {
+  agentDir: string;
+  baseUrl?: string;
+  key: string;
+  signal?: AbortSignal;
+}): Promise<{ added: string[]; removed: string[]; total: number } | undefined> {
+  const cfg = readProviderConfig(options.agentDir);
+  let bundled: BundledCatalog[] = [];
+  try {
+    bundled = readPiCatalogs(options.agentDir, { exclude: [PROVIDER_ID] });
+  } catch {
+    bundled = [];
+  }
+  const curatedSource = cfg?.models && cfg.models.length ? cfg.models : STATIC_MODELS;
+  const curated = curatedSource.map((m) => normalize(m, cfg?.compat));
+  const curatedById = new Map(curated.map((m) => [m.id, m]));
+  const storedModels = (options.agentDir ? readStoredModels(options.agentDir) : []).filter((m) => m.id !== undefined);
+  const baseUrl = options.baseUrl ?? cfg?.baseUrl ?? OPENDESIGN_BASE_URL;
+  const signal = options.signal ?? AbortSignal.timeout(15_000);
+
+  const live = await fetchLiveListing(baseUrl, options.key, signal);
+  if (!live || !live.length) return undefined;
+
+  reconcileRetired(options.agentDir, new Set(live.map((l) => l.id)), [...storedModels, ...curated]);
+  const models = buildFromListing({
+    live,
+    curatedById,
+    storedById: new Map(storedModels.map((m) => [m.id, m])),
+    bundled,
+    compat: cfg?.compat,
+  });
+  persistStoreEntry(options.agentDir, models);
+  writeRefreshStamp(options.agentDir, { lastAttemptAt: Date.now(), lastSuccessAt: Date.now() });
+
+  const before = new Set(storedModels.map((m) => m.id));
+  const after = new Set(models.map((m) => m.id));
+  return {
+    added: [...after].filter((id) => !before.has(id)),
+    removed: [...before].filter((id) => !after.has(id)),
+    total: models.length,
+  };
+}
+
+/** The models a previous session stored, in `models-store.json` shape. */
+export function readStoredModels(agentDir: string): LiveModelConfig[] {
+  try {
+    const parsed = JSON.parse(readFileSync(join(agentDir, STORE_FILE), "utf8")) as Record<
+      string,
+      { models?: LiveModelConfig[] }
+    >;
+    const entry = parsed?.[PROVIDER_ID];
+    return Array.isArray(entry?.models) ? entry.models : [];
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Plan filter
+// ---------------------------------------------------------------------------
+//
+// The gateway states what exists for a key, never what the subscription pays
+// for: `GET /models` carries no tier. So the plan is declared once — a file or
+// an env var — and the map in plan-models.ts decides which of the served ids
+// belong to it. Filtering is a view over the catalog: the store keeps every
+// model, so changing plan shows the new set without refetching anything.
+
+const PLAN_FILE = "opendesign-plan.json";
+/** Env override; wins over the stored file. */
+const PLAN_ENV = "PI_OPENDESIGN_PLAN";
+
+export type PlanSelection = PlanId | typeof PLAN_ALL;
+
+export interface PlanSetting {
+  /** The effective plan, or undefined when filtering is off. */
+  plan?: PlanSelection;
+  /** Where the value came from, so /opendesign-plan can say it out loud. */
+  source: "env" | "file" | "none";
+}
+
+function isPlanId(value: string): value is PlanId {
+  return (["go", "plus", "pro", "max", "ultra"] as const).includes(value as PlanId);
+}
+
+/** The plan the session should show, env first, then the stored file. */
+export function resolvePlan(agentDir: string): PlanSetting {
+  const fromEnv = process.env[PLAN_ENV]?.trim().toLowerCase();
+  if (fromEnv === PLAN_ALL) return { plan: PLAN_ALL, source: "env" };
+  if (fromEnv && isPlanId(fromEnv)) return { plan: fromEnv, source: "env" };
+  try {
+    const parsed = JSON.parse(readFileSync(join(agentDir, PLAN_FILE), "utf8")) as { plan?: unknown };
+    const stored = typeof parsed?.plan === "string" ? parsed.plan.trim().toLowerCase() : "";
+    if (stored === PLAN_ALL) return { plan: PLAN_ALL, source: "file" };
+    if (isPlanId(stored)) return { plan: stored, source: "file" };
+  } catch {
+    // no file yet, or unreadable: filtering stays off rather than guessing
+  }
+  return { source: "none" };
+}
+
+/** Persist the chosen plan so the next session starts with it. */
+export function writePlan(agentDir: string, plan: PlanSelection): void {
+  writeFileSync(join(agentDir, PLAN_FILE), `${JSON.stringify({ plan }, null, 2)}\n`);
+}
+
+export interface PlanFilterResult {
+  models: LiveModelConfig[];
+  /** Hidden because the table says this plan does not include them. */
+  hiddenByPlan: string[];
+  /** Hidden because the table does not list them at all. */
+  hiddenNotInTable: string[];
+}
+
+/**
+ * Reduce the catalog to what the plan includes.
+ *
+ * An id with no row in the table is hidden while a plan is active — the table is
+ * the only evidence of entitlement, and showing an unlisted model is how a
+ * flagship leaks into Go. The count is reported by /opendesign-plan so a new
+ * model the page has not listed yet is visible as a number, not as silence.
+ */
+export function applyPlan(models: readonly LiveModelConfig[], plan: PlanSelection | undefined): PlanFilterResult {
+  if (!plan || plan === PLAN_ALL) return { models: [...models], hiddenByPlan: [], hiddenNotInTable: [] };
+  const kept: LiveModelConfig[] = [];
+  const hiddenByPlan: string[] = [];
+  const hiddenNotInTable: string[] = [];
+  for (const model of models) {
+    const row = planRowFor(model.id);
+    if (!row) {
+      hiddenNotInTable.push(model.id);
+      continue;
+    }
+    if (row.plans[plan]?.included) kept.push(model);
+    else hiddenByPlan.push(model.id);
+  }
+  return { models: kept, hiddenByPlan, hiddenNotInTable };
+}
+
 export function makeRefreshModels(options: RefreshModelsOptions) {
   const envName = options.killSwitchEnv ?? "PI_OPENDESIGN_LIVE";
+  // Snapshot once per refresh: one /opendesign-plan edit cannot change the list
+  // halfway through building it.
+  const plan = resolvePlan(options.agentDir).plan;
 
   return async function refreshModels(
     ctx: RefreshModelsContextLike,
@@ -899,7 +1241,11 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
     );
 
     // ---- Phase 1: cache-only restore (runs on every runtime creation) ----
-    if (!ctx.allowNetwork) {
+    //
+    // Also the answer when the live layer is not due yet, so "offline" and
+    // "stale" resolve through exactly the same merge and cannot drift apart.
+    const compat = cfg?.compat;
+    const mergeCached = (): LiveModelConfig[] | undefined => {
       if (!storedModels.length) return undefined;
       // Ids a previous SUCCESSFUL live check found retired must not come back,
       // neither from the store nor from models.json. Without this the union
@@ -913,23 +1259,65 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
       for (const m of [...liveStored, ...liveCurated]) if (!ids.includes(m.id)) ids.push(m.id);
       const merged = ids.map((id) => {
         const storedEntry = liveStored.find((m) => m.id === id);
-        return normalize(curatedById.get(id) ?? (storedEntry as LiveModelConfig), cfg?.compat);
+        return normalize(curatedById.get(id) ?? (storedEntry as LiveModelConfig), compat);
       });
-      const mergedDonated = overlayBundled(merged, bundled);
-      if (ctx.signal.aborted) return mergedDonated;
-      if (!sameModels(mergedDonated, storedModels)) {
+      return overlayBundled(merged, bundled);
+    };
+
+    /** Serve the cached merge, persisting it only when it actually moved. */
+    const settleCached = async (): Promise<LiveModelConfig[] | undefined> => {
+      const merged = mergeCached();
+      if (!merged) return undefined;
+      if (ctx.signal.aborted) return merged;
+      if (!sameModels(merged, storedModels)) {
         const ok = await ctx.publish({
-          persist: { models: mergedDonated, checkedAt: ctx.stored?.checkedAt },
+          persist: { models: merged, checkedAt: ctx.stored?.checkedAt },
         });
         if (!ok || ctx.signal.aborted) return undefined;
       }
-      return mergedDonated;
-    }
+      return applyPlan(merged, plan).models;
+    };
+
+    if (!ctx.allowNetwork) return settleCached();
 
     // ---- Phase 2: live membership (network + credential) ----
     const key = ctx.credential?.type === "api_key" ? ctx.credential.key : undefined;
     if (!key) return undefined;
 
+    // Freshness is decided here, not by the fact that a session started. An
+    // explicit ask (Pi's own refresh through `ctx.force`, the env var, or the
+    // command) bypasses the schedule and is the only path that waits.
+    const forced = truthyEnv(REFRESH_NOW_ENV) || ctx.force === true;
+    const stamp = readRefreshStamp(options.agentDir);
+    const now = Date.now();
+    const due = forced || now - (stamp.lastSuccessAt ?? 0) >= refreshTtlMs();
+    const throttled =
+      !forced && stamp.lastAttemptAt !== undefined && now - stamp.lastAttemptAt < MIN_REFRESH_ATTEMPT_GAP_MS;
+
+    if (!due || throttled) return settleCached();
+
+    // Claim the attempt BEFORE the fetch, so a second session starting a second
+    // later is throttled instead of racing this one to the gateway.
+    writeRefreshStamp(options.agentDir, { ...stamp, lastAttemptAt: now });
+
+    if (!forced) {
+      // Stale-while-revalidate. This session keeps the catalog that already
+      // works; the fetch lands in the store for the next one. Startup costs
+      // nothing even though the gateway may take its full timeout to answer.
+      void refreshInBackground({
+        agentDir: options.agentDir,
+        baseUrl,
+        key,
+        curated,
+        curatedById,
+        storedModels,
+        bundled,
+        compat,
+      });
+      return settleCached();
+    }
+
+    // Explicit refresh: waited, so this run sees the result.
     const live = await fetchLiveListing(baseUrl, key, ctx.signal);
     if (!live || ctx.signal.aborted) return undefined;
 
@@ -939,45 +1327,22 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
       reconcileRetired(options.agentDir, new Set(live.map((l) => l.id)), [...storedModels, ...curated]);
     }
 
-    const storedById = new Map(storedModels.map((m) => [m.id, m]));
-    const out: LiveModelConfig[] = [];
-    // Ids this refresh characterised from free metadata alone. They are the only
-    // ones the gateway budget may lower: curated and stored values have evidence
-    // behind them, a free entry has a declaration and nothing else.
-    const freeIds = new Set<string>();
-    for (const listing of live) {
-      const known = curatedById.get(listing.id);
-      if (known) {
-        out.push(known); // curated values are never overwritten by metadata
-        continue;
-      }
-      const previous = storedById.get(listing.id);
-      if (previous) {
-        out.push(normalize(previous, cfg?.compat)); // already resolved in a past session
-        continue;
-      }
-      // Brand-new id. Built from free sources only: `GET /models` metadata plus
-      // Pi's bundled catalogs. No POST, no charge, no timeout to blow.
-      out.push(freeModel(listing));
-      freeIds.add(listing.id);
-    }
-
-    // Los catalogos de Pi se aplican DESPUES de construir, para que ganen
-    // sobre la capa curada: el orden es model card > openrouter > resto, igual
-    // que en el bridge de EnClave.
-    //
-    // Y sobre los ids nuevos, despues de los donantes, el techo lo manda el
-    // gateway: un catalogo de proveedor no puede declarar mas salida de la que
-    // el endpoint presupuesta para un modelo que nadie midio.
-    const ceilings = new Map<string, number>();
-    for (const listing of live) if (listing.outputBudget !== undefined) ceilings.set(listing.id, listing.outputBudget);
-    const donated = clampToGatewayBudget(overlayBundled(out, bundled), ceilings, freeIds);
+    const donated = buildFromListing({
+      live,
+      curatedById,
+      storedById: new Map(storedModels.map((m) => [m.id, m])),
+      bundled,
+      compat,
+    });
 
     // Se publica ANTES de cualquier trabajo lento, y no hay trabajo lento. Un
     // refresh abortado despues de este punto deja el catalogo persistido, que
     // es la mitad de la no-convergencia del issue #1.
     const persisted = await ctx.publish({ persist: { models: donated, checkedAt: Date.now() } });
-    if (!persisted || ctx.signal.aborted) return donated;
+    // Only a SUCCESS sets the freshness clock. A fetch that failed must not buy
+    // 24 h of silence.
+    if (persisted) writeRefreshStamp(options.agentDir, { lastAttemptAt: now, lastSuccessAt: Date.now() });
+    if (!persisted || ctx.signal.aborted) return applyPlan(donated, plan).models;
 
     // Maintenance-only and explicitly paid: re-probe the curated ids and report
     // drift + retired ids. Never runs on the refresh path; gated behind an env
@@ -986,6 +1351,6 @@ export function makeRefreshModels(options: RefreshModelsOptions) {
       await runReprobeAudit({ agentDir: options.agentDir, baseUrl, key, signal: ctx.signal, curated, live });
     }
 
-    return donated;
+    return applyPlan(donated, plan).models;
   };
 }

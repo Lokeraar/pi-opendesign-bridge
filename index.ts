@@ -64,11 +64,21 @@ function readPackageVersion(): string | undefined {
   }
 }
 import {
+  applyPlan,
   makeRefreshModels,
   readProviderConfig,
+  readStoredModels,
+  refreshCatalogNow,
+  resolvePlan,
   STATIC_MODELS,
+  writePlan,
   OPENDESIGN_BASE_URL,
 } from "./opendesign-live.ts";
+import type { PlanSelection } from "./opendesign-live.ts";
+import { PLAN_ALL, PLAN_IDS } from "./plan-models.ts";
+
+/** Every value /opendesign-plan accepts: the five plans plus the unfiltered view. */
+const PLAN_CHOICES: readonly string[] = [...PLAN_IDS, PLAN_ALL];
 
 export default async function (pi: ExtensionAPI) {
   const agentDir = getAgentDir();
@@ -88,4 +98,109 @@ export default async function (pi: ExtensionAPI) {
     // models.json list) and passes no `baseUrl` either, so models.json wins.
     ...(hasModels ? {} : { baseUrl: cfg?.baseUrl ?? OPENDESIGN_BASE_URL, models: STATIC_MODELS }),
   });
+
+  // The schedule refreshes in the background once a day; this is the "now"
+  // button. It waits, because somebody who types it is asking for the answer in
+  // this run, and it reports what actually moved instead of claiming success.
+  pi.registerCommand("opendesign-refresh", {
+    description: "Refresh the OpenDesign model catalog now (free: GET /models, no inference)",
+    handler: async (_args, ctx) => {
+      const key = readApiKey(agentDir);
+      if (!key) {
+        ctx.ui.notify("OpenDesign is not logged in. Run /login opendesign first.", "error");
+        return;
+      }
+      ctx.ui.notify("Refreshing the OpenDesign catalog...", "info");
+      try {
+        const result = await refreshCatalogNow({ agentDir, key });
+        if (!result) {
+          ctx.ui.notify("The gateway did not answer; the current catalog is unchanged.", "error");
+          return;
+        }
+        let summary = result.total + " models";
+        if (result.added.length > 0) summary += "; new: " + result.added.join(", ");
+        if (result.removed.length > 0) summary += "; dropped: " + result.removed.join(", ");
+        ctx.ui.notify("OpenDesign catalog refreshed: " + summary + ". Open /model to pick.", "info");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify("Refresh failed: " + message, "error");
+      }
+    },
+  });
+
+  // What the subscription pays for is not in the API, so the plan is declared:
+  // this command shows the current one and how much of the catalog it hides,
+  // and accepts a new plan to persist for the next sessions.
+  pi.registerCommand("opendesign-plan", {
+    description: "Show or set the OpenDesign plan filter (go | plus | pro | max | ultra | all)",
+    handler: async (args, ctx) => {
+      const wanted = (args ?? "").trim().toLowerCase();
+      if (wanted === "") {
+        reportPlan(ctx);
+        return;
+      }
+      if (!PLAN_CHOICES.includes(wanted)) {
+        ctx.ui.notify("Unknown plan: " + wanted + ". Use go, plus, pro, max, ultra or all.", "error");
+        return;
+      }
+      try {
+        writePlan(agentDir, wanted as PlanSelection);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        ctx.ui.notify("Could not save the plan: " + message, "error");
+        return;
+      }
+      reportPlan(ctx);
+      ctx.ui.notify("Plan saved: " + wanted + ". Reopen /model (or restart) to see the list.", "info");
+    },
+  });
+}
+
+/** What the command handler needs from Pi's command context. */
+interface NotifyContext {
+  ui: {
+    notify(message: string, level: "info" | "warning" | "error"): void;
+  };
+}
+
+/** Print the plan in force and what it includes or hides. */
+function reportPlan(ctx: NotifyContext): void {
+  const agentDir = getAgentDir();
+  const setting = resolvePlan(agentDir);
+  if (!setting.plan) {
+    ctx.ui.notify("No plan filter is set: the whole catalog is shown. Set one with /opendesign-plan go", "info");
+    return;
+  }
+  const models = readStoredModels(agentDir);
+  const result = applyPlan(models, setting.plan);
+  const lines: string[] = [];
+  lines.push("Plan: " + setting.plan + " (" + setting.source + ")");
+  lines.push("visible: " + result.models.length + " of " + models.length);
+  if (result.hiddenByPlan.length > 0) {
+    lines.push("hidden by plan: " + result.hiddenByPlan.length);
+  }
+  if (result.hiddenNotInTable.length > 0) {
+    lines.push("not in the pricing table: " + result.hiddenNotInTable.length + " (" + result.hiddenNotInTable.slice(0, 8).join(", ") + (result.hiddenNotInTable.length > 8 ? ", ..." : "") + ")");
+  }
+  ctx.ui.notify(lines.join(" | "), "info");
+}
+
+/**
+ * The stored gateway key, read the way the bridge's own docs describe it:
+ * `auth.json` in the agent dir maps a provider to `{ type, key }`. Undefined when the
+ * user never logged in, which is reported instead of guessed at.
+ */
+function readApiKey(agentDir: string): string | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(join(agentDir, "auth.json"), "utf8")) as Record<
+      string,
+      { key?: string } | string
+    >;
+    const entry = parsed?.opendesign;
+    if (typeof entry === "string") return entry.trim() || undefined;
+    const key = entry?.key?.trim();
+    return key ? key : undefined;
+  } catch {
+    return undefined;
+  }
 }
